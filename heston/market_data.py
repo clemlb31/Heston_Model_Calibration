@@ -242,6 +242,79 @@ class MarketData:
         atm = df.iloc[(df['delta'] - 0.5).abs().argsort()[:10]]
         return atm['strike'].median()
 
+    # ── Chaine d'options Yahoo Finance (download_spy.py) ──
+
+    @classmethod
+    def from_yahoo(
+        cls,
+        csv_path: str,
+        metadata_path: str,
+        min_maturity_days: int = 14,
+        moneyness_range: tuple[float, float] = (0.85, 1.15),
+        min_volume: int = 1,
+        max_iv_spread: float = 0.01,
+    ) -> "MarketData":
+        """
+        Load one snapshot of calls and recompute implied volatilities from mid quotes.
+
+        Maturities are counted from the snapshot date to the expiration date. Quotes
+        whose bid-ask spread is worth more than `max_iv_spread` of volatility
+        (spread / vega) carry no usable information on the smile and are dropped,
+        and so are stale quotes: a call may not cost more than one with a lower strike.
+        """
+        with open(metadata_path) as f:
+            meta = json.load(f)
+        S0, r, q = meta["spot"], meta["risk_free_rate"], meta["dividend_yield"]
+
+        df = pd.read_csv(csv_path)
+        df["maturity_days"] = (
+            pd.to_datetime(df["expiration"]) - pd.Timestamp(meta["date"])
+        ).dt.days
+        df["maturity_years"] = df["maturity_days"] / 365.0
+        df["moneyness"] = df["strike"] / S0
+        df["mid_price"] = (df["bid"] + df["ask"]) / 2
+
+        T = df["maturity_years"]
+        floor = np.maximum(S0 * np.exp(-q * T) - df["strike"] * np.exp(-r * T), 0)
+        df = df[
+            (df["maturity_days"] >= min_maturity_days)
+            & df["moneyness"].between(*moneyness_range)
+            & (df["volume"] >= min_volume)
+            & (df["bid"] > 0.05)
+            & (df["ask"] > df["bid"])
+            & (df["mid_price"] > floor + 0.01)
+        ].copy()
+
+        df["implied_volatility"] = [
+            BlackScholes.implied_vol(p, S0, K, t, r, q)
+            for p, K, t in zip(df["mid_price"], df["strike"], df["maturity_years"])
+        ]
+        vega = np.array([
+            BlackScholes.vega(S0, K, t, r, q, iv)
+            for K, t, iv in zip(df["strike"], df["maturity_years"], df["implied_volatility"])
+        ])
+        df = df[(df["ask"] - df["bid"]) <= max_iv_spread * vega]
+        df = df.sort_values(["maturity_days", "strike"])
+        previous = df.groupby("maturity_days")["mid_price"].shift()
+        df = df[~(df["mid_price"] > previous)].reset_index(drop=True)
+
+        return cls(
+            S0=S0, r=r, q=q, date=meta["date"],
+            strikes=df["strike"].values,
+            maturities=df["maturity_years"].values,
+            market_ivs=df["implied_volatility"].values,
+            df=df,
+        )
+
+    def subset(self, mask: np.ndarray) -> "MarketData":
+        """Same market restricted to the options selected by a boolean mask."""
+        return MarketData(
+            S0=self.S0, r=self.r, q=self.q, date=self.date,
+            strikes=self.strikes[mask], maturities=self.maturities[mask],
+            market_ivs=self.market_ivs[mask],
+            df=None if self.df is None else self.df[mask].reset_index(drop=True),
+        )
+
     # ── Donnees synthetiques ──
 
     @classmethod
