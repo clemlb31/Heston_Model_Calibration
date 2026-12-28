@@ -7,16 +7,39 @@ class HestonPricer:
     """
     Pricing semi-analytique du modele de Heston.
     Formulation stable d'Albrecher et al. (2007).
-    Integration par quadrature sur grille fixe.
+
+    Integration trapezoidale a pas fixe. La borne superieure depend de la
+    maturite : la fonction caracteristique decroit lentement quand T est petit,
+    et une borne fixe tronque les prix des options courtes.
     """
 
     def __init__(self, S0: float, r: float, q: float = 0.0,
-                 n_points: int = 500, u_max: float = 100.0):
+                 du: float = 0.2, u_max: float = 100.0,
+                 u_cap: float = 3200.0, tail_tol: float = 1e-7):
         self.S0 = S0
         self.r = r
         self.q = q
-        self.u_grid = np.linspace(1e-8, u_max, n_points)
-        self.du = self.u_grid[1] - self.u_grid[0]
+        self.du = du
+        self.u_max = u_max        # borne de depart
+        self.u_cap = u_cap        # borne maximale
+        self.tail_tol = tail_tol  # module de l'integrande tolere a la borne
+
+    def _grid(self, T: float, params: HestonParams):
+        """Grille et fonctions caracteristiques, bornes doublees jusqu'a tail_tol."""
+        u_max = self.u_max
+        while u_max < self.u_cap:
+            end = np.array([u_max])
+            tail = max(
+                abs(self._characteristic_function(end, T, params, j)[0]) / u_max
+                for j in (1, 2)
+            )
+            if tail < self.tail_tol:
+                break
+            u_max *= 2
+        u = np.arange(1e-8, u_max + self.du, self.du)
+        f1 = self._characteristic_function(u, T, params, j=1)
+        f2 = self._characteristic_function(u, T, params, j=2)
+        return u, f1, f2
 
     def _characteristic_function(self, u: np.ndarray, T: float,
                                   params: HestonParams, j: int) -> np.ndarray:
@@ -55,40 +78,19 @@ class HestonPricer:
 
     def call_price(self, K: float, T: float, params: HestonParams) -> float:
         """Prix d'un call europeen via inversion de Fourier."""
-        log_K = np.log(K)
-        u = self.u_grid
-
-        f1 = self._characteristic_function(u, T, params, j=1)
-        f2 = self._characteristic_function(u, T, params, j=2)
-
-        integrand1 = np.real(np.exp(-1j * u * log_K) * f1 / (1j * u))
-        integrand2 = np.real(np.exp(-1j * u * log_K) * f2 / (1j * u))
-
-        P1 = 0.5 + (1.0 / np.pi) * np.trapezoid(integrand1, dx=self.du)
-        P2 = 0.5 + (1.0 / np.pi) * np.trapezoid(integrand2, dx=self.du)
-
-        price = self.S0 * np.exp(-self.q * T) * P1 - K * np.exp(-self.r * T) * P2
-        return max(price, 0.0)
+        return float(self.call_prices_vectorized(np.array([K]), np.array([T]), params)[0])
 
     def call_prices_vectorized(self, strikes: np.ndarray,
                                 maturities: np.ndarray,
                                 params: HestonParams) -> np.ndarray:
-        """Prix de plusieurs calls (vectorise sur la grille u, boucle sur K/T)."""
+        """Prix de plusieurs calls (une grille par maturite, boucle sur K)."""
         prices = np.zeros(len(strikes))
-        unique_T = np.unique(maturities)
-
-        for T in unique_T:
-            mask = maturities == T
-            f1 = self._characteristic_function(self.u_grid, T, params, j=1)
-            f2 = self._characteristic_function(self.u_grid, T, params, j=2)
-
-            for i in np.where(mask)[0]:
-                log_K = np.log(strikes[i])
-                exp_factor = np.exp(-1j * self.u_grid * log_K)
-                int1 = np.real(exp_factor * f1 / (1j * self.u_grid))
-                int2 = np.real(exp_factor * f2 / (1j * self.u_grid))
-                P1 = 0.5 + (1.0 / np.pi) * np.trapezoid(int1, dx=self.du)
-                P2 = 0.5 + (1.0 / np.pi) * np.trapezoid(int2, dx=self.du)
+        for T in np.unique(maturities):
+            u, f1, f2 = self._grid(T, params)
+            for i in np.where(maturities == T)[0]:
+                kernel = np.exp(-1j * u * np.log(strikes[i])) / (1j * u)
+                P1 = 0.5 + np.trapezoid(np.real(kernel * f1), dx=self.du) / np.pi
+                P2 = 0.5 + np.trapezoid(np.real(kernel * f2), dx=self.du) / np.pi
                 prices[i] = max(
                     self.S0 * np.exp(-self.q * T) * P1
                     - strikes[i] * np.exp(-self.r * T) * P2,
